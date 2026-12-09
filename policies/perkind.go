@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
+	"github.com/nbd-wtf/go-nostr/nip40"
 )
 
 // eventCheck is one write policy of one kind: reject with a message, or pass.
@@ -109,6 +110,7 @@ var errorMessageKeys = map[string]bool{
 	"auth_required":          true,
 	"too_old":                true,
 	"in_future":              true,
+	"retention":              true,
 	"expiration":             true,
 	"missing_tag":            true,
 	"tag_pattern":            true,
@@ -207,6 +209,24 @@ func (r *KindRule) ageChecks() (out []eventCheck) {
 	return out
 }
 
+// retentionCheck rejects an event that is already past this kind's retention:
+// storing it would only hand it to the next sweep.
+func (r *KindRule) retentionCheck() eventCheck {
+	if r.Retention.Duration <= 0 {
+		return nil
+	}
+	retention := r.Retention
+	inner := func(_ context.Context, evt *nostr.Event) (bool, string) {
+		if evt.CreatedAt <= nostr.Now()-nostr.Timestamp(retention.Seconds()) {
+			return true, fmt.Sprintf("invalid: event is older than this relay's retention (%s)", retention.canonical())
+		}
+		return false, ""
+	}
+	return r.withTemplate("retention", inner, func(*nostr.Event) map[string]string {
+		return map[string]string{"limit": retention.canonical()}
+	})
+}
+
 // expirationEventCheck enforces NIP-40 for one kind. When required is set the
 // event must carry exactly one valid "expiration" tag in the future; when max is
 // set the tag, mandatory or not, may not point further ahead than max.
@@ -252,15 +272,28 @@ func expirationEventCheck(required bool, max time.Duration) eventCheck {
 	}
 }
 
+// alreadyExpiredCheck is the NIP-40 rule of a kind that neither demands nor caps
+// an expiration: the tag is optional, but an event whose tag has already passed
+// is refused rather than stored for the sweep to remove. Only a tag the sweep
+// would act on counts — a malformed one is ignored, as NIP-40 ignores it, so a
+// lenient kind stays lenient.
+func alreadyExpiredCheck(_ context.Context, evt *nostr.Event) (bool, string) {
+	if expiresAt := nip40.GetExpiration(evt.Tags); expiresAt != -1 && expiresAt <= nostr.Now() {
+		return true, "invalid: event is already expired"
+	}
+	return false, ""
+}
+
 // expirationCheck is the NIP-40 rule of this kind: mandatory when "expiration"
-// is in required_tags, capped by max_expiration either way.
+// is in required_tags, capped by max_expiration either way, and never already
+// in the past.
 func (r *KindRule) expirationCheck() eventCheck {
 	required := slices.Contains(r.RequiredTags, "expiration")
-	if !required && r.MaxExpiration.Duration <= 0 {
-		return nil
-	}
 	max := r.MaxExpiration.Duration
-	inner := expirationEventCheck(required, max)
+	inner := alreadyExpiredCheck
+	if required || max > 0 {
+		inner = expirationEventCheck(required, max)
+	}
 	return r.withTemplate("expiration", inner, func(*nostr.Event) map[string]string {
 		return map[string]string{"limit": Duration{max}.canonical()}
 	})
@@ -406,6 +439,9 @@ func (r *KindRule) checks() []eventCheck {
 		out = append(out, check)
 	}
 	out = append(out, r.ageChecks()...)
+	if check := r.retentionCheck(); check != nil {
+		out = append(out, check)
+	}
 	if check := r.expirationCheck(); check != nil {
 		out = append(out, check)
 	}

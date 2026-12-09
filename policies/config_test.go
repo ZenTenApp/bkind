@@ -37,8 +37,18 @@ func wire(t *testing.T, cfg policies.Config) (*bkind.Relay, policies.KindRules) 
 
 // writePolicy returns the per-kind write gate of a wired relay: RejectEvent[0]
 // is the whitelist gate, RejectEvent[1] the per-kind checks.
+//
+// An event literal without a created_at is stamped now: a zero created_at is
+// 1970, which every retention would refuse, and that is not what those tests are
+// about. A test about time sets created_at itself.
 func writePolicy(relay *bkind.Relay) func(context.Context, *nostr.Event) (bool, string) {
-	return relay.RejectEvent[len(relay.RejectEvent)-1]
+	gate := relay.RejectEvent[len(relay.RejectEvent)-1]
+	return func(ctx context.Context, evt *nostr.Event) (bool, string) {
+		if evt.CreatedAt == 0 {
+			evt.CreatedAt = nostr.Now()
+		}
+		return gate(ctx, evt)
+	}
 }
 
 func aliceCtx() context.Context {
@@ -100,16 +110,27 @@ func TestDefaultConfigIsValid(t *testing.T) {
 		if rule.MaxEventContentSize.Bytes != 4096 {
 			t.Fatalf("kind %d max_event_content_size is %d, want 4096", kind, rule.MaxEventContentSize.Bytes)
 		}
-		if rule.MaxExpiration.Duration != 75*time.Hour {
-			t.Fatalf("kind %d max_expiration is %v, want 75h", kind, rule.MaxExpiration.Duration)
+		// nothing is asked of clients about lifetime: retention is the relay's own
+		if rule.MaxExpiration.Duration != 0 {
+			t.Fatalf("kind %d max_expiration is %v, want none", kind, rule.MaxExpiration.Duration)
+		}
+		if rule.MaxFutureAge.Duration != 15*time.Minute {
+			t.Fatalf("kind %d max_age_event_in_future is %v, want 15m", kind, rule.MaxFutureAge.Duration)
 		}
 		// kind 4 addresses its recipient, 5 and 62 do not
 		if kind == 4 {
-			if len(rule.RequiredTags) != 3 || rule.RequiredTags[0] != "p" {
+			if !reflect.DeepEqual(rule.RequiredTags, []string{"p"}) {
 				t.Fatalf("kind 4 required_tags are %v", rule.RequiredTags)
 			}
-		} else if len(rule.RequiredTags) != 2 || rule.RequiredTags[0] != "expiration" || rule.RequiredTags[1] != "client" {
+		} else if len(rule.RequiredTags) != 0 {
 			t.Fatalf("kind %d required_tags are %v", kind, rule.RequiredTags)
+		}
+	}
+	// DMs and deletions are kept 30 days; a vanish request is kept forever, since
+	// it is what stops the vanished key's events from being published again
+	for kind, want := range map[uint16]time.Duration{4: 30 * 24 * time.Hour, 5: 30 * 24 * time.Hour, 62: 0} {
+		if got := cfg.Rule(kind).Retention.Duration; got != want {
+			t.Fatalf("kind %d retention is %v, want %v", kind, got, want)
 		}
 	}
 	// a valid "p" tag is demanded by the tag rules, which is also what makes the
@@ -592,7 +613,8 @@ func TestShapeIsNotASetting(t *testing.T) {
 
 func TestPerKindRulesDiffer(t *testing.T) {
 	cfg := policies.DefaultConfig()
-	// kind 4 keeps its mandatory expiration; kind 62 drops it
+	// kind 4 opts into a mandatory expiration; kind 62 does not
+	cfg.Rules["4"].RequiredTags = []string{"p", "expiration", "client"}
 	cfg.Rules["62"].RequiredTags = []string{"client"}
 
 	relay, _ := wire(t, cfg)
@@ -733,8 +755,8 @@ func TestErrorTemplates(t *testing.T) {
 	}
 
 	missing := &nostr.Event{Kind: 4, PubKey: aliceKey, Content: "ciphertext",
-		Tags: nostr.Tags{{"p", bobKey}, nearExpiration()}}
-	if reject, msg := write(aliceCtx(), missing); !reject || msg != "invalid: missing required tag: client" {
+		Tags: nostr.Tags{nearExpiration(), {"client", "x"}}}
+	if reject, msg := write(aliceCtx(), missing); !reject || msg != "invalid: missing required tag: p" {
 		t.Fatalf("the custom missing_tag message was not rendered: %v %q", reject, msg)
 	}
 
@@ -755,10 +777,10 @@ func TestErrorTemplates(t *testing.T) {
 	}
 
 	// a rejection with no template keeps the built-in message
-	untagged := &nostr.Event{Kind: 4, PubKey: aliceKey, Content: strings.Repeat("x", 4097),
+	stale := &nostr.Event{Kind: 4, PubKey: aliceKey, CreatedAt: nostr.Now() - 31*24*3600, Content: strings.Repeat("x", 4097),
 		Tags: nostr.Tags{{"p", bobKey}, {"client", "x"}}}
-	if reject, msg := write(aliceCtx(), untagged); !reject || !strings.Contains(msg, "expiration") {
-		t.Fatalf("the built-in expiration message must survive: %v %q", reject, msg)
+	if reject, msg := write(aliceCtx(), stale); !reject || msg != "invalid: event is older than this relay's retention (30d)" {
+		t.Fatalf("the built-in retention message must survive: %v %q", reject, msg)
 	}
 }
 
@@ -1427,6 +1449,7 @@ func TestInvalidExamplesFail(t *testing.T) {
 	expectations := map[string]string{
 		"bad-duration.json":      "not an ISO-8601 duration",
 		"bad-regex.json":         "not a valid regular expression",
+		"bad-retention.json":     "longer than retention",
 		"bad-size.json":          "is not a size",
 		"empty-document.json":    "would serve nothing",
 		"gate-conflict.json":     "cannot be combined",

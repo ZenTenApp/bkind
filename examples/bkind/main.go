@@ -106,13 +106,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	retention := "no expiration policy"
-	for _, rule := range cfg.policies.RulesByKind() {
-		if slices.Contains(rule.RequiredTags, "expiration") {
-			retention = fmt.Sprintf("mandatory NIP-40 expiration (max %s)", rule.MaxExpiration)
-			break
-		}
-	}
+	retention := retentionSummary(cfg.policies)
 
 	go func() {
 		logger.Info("listening",
@@ -302,6 +296,25 @@ func openStore(path string, maxLimit int, logger *slog.Logger) (store, error) {
 		deleteEvent: db.DeleteEvent,
 		close:       func() { db.Close() },
 	}, nil
+}
+
+// retentionSummary is the startup line's view of how long each kind is kept:
+// "4=30d 5=30d 62=forever", with "+nip40" on kinds that also demand an expiration
+// tag of their own.
+func retentionSummary(c policies.Config) string {
+	parts := make([]string, 0, 4)
+	for _, kind := range c.KindNumbers() {
+		rule := c.Rule(kind)
+		kept := "forever"
+		if rule.Retention.Duration > 0 {
+			kept = rule.Retention.String()
+		}
+		if slices.Contains(rule.RequiredTags, "expiration") {
+			kept += "+nip40"
+		}
+		parts = append(parts, fmt.Sprintf("%d=%s", kind, kept))
+	}
+	return strings.Join(parts, " ")
 }
 
 // dropExpired hides events whose NIP-40 expiration has already passed but that the

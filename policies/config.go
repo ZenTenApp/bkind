@@ -116,8 +116,9 @@ type RuleSettings struct {
 	// chooses freely. Zero means no limit. It is what NIP-11 advertises as
 	// max_content_length.
 	MaxEventContentSize Size `json:"max_event_content_size"`
-	// MaxExpiration caps how far a NIP-40 "expiration" tag may point. Zero means
-	// no cap.
+	// MaxExpiration caps how far a NIP-40 "expiration" tag may point: an event
+	// asking for more is rejected. Zero means no cap. To bound how long events
+	// are kept without asking anything of clients, use Retention instead.
 	MaxExpiration Duration `json:"max_expiration"`
 	// MaxAge rejects events created_at further in the past than this. Zero
 	// means no limit.
@@ -125,6 +126,11 @@ type RuleSettings struct {
 	// MaxFutureAge rejects events created_at further in the future than this —
 	// the clock-skew allowance. Zero means no limit.
 	MaxFutureAge Duration `json:"max_age_event_in_future"`
+	// Retention is how long the relay keeps an event of this kind, counted from
+	// its created_at. The sweep deletes it afterwards and queries stop returning
+	// it; an event that arrives already past it is rejected. An event's own NIP-40
+	// expiration still applies when it comes first. Zero means keep forever.
+	Retention Duration `json:"retention"`
 	// RequiredTags must each appear exactly once with a non-empty value.
 	// "expiration" here means a mandatory NIP-40 tag.
 	RequiredTags []string `json:"required_tags"`
@@ -401,8 +407,17 @@ func validateFields(f *RuleSettings, where string) error {
 	if f.MaxEventContentSize.Bytes < 0 {
 		return fmt.Errorf("%s: max_event_content_size cannot be negative", where)
 	}
-	if f.MaxExpiration.Duration < 0 || f.MaxAge.Duration < 0 || f.MaxFutureAge.Duration < 0 {
+	if f.MaxExpiration.Duration < 0 || f.MaxAge.Duration < 0 || f.MaxFutureAge.Duration < 0 || f.Retention.Duration < 0 {
 		return fmt.Errorf("%s: durations cannot be negative", where)
+	}
+	if f.Retention.Duration > 0 && f.Retention.Duration < time.Second {
+		return fmt.Errorf("%s: retention %s is under a second; created_at has one-second resolution", where, f.Retention.canonical())
+	}
+	// an event accepted for being younger than max_age_of_event but already older
+	// than retention would be stored only to be swept: the window is a mistake
+	if f.Retention.Duration > 0 && f.MaxAge.Duration > f.Retention.Duration {
+		return fmt.Errorf("%s: max_age_of_event (%s) is longer than retention (%s), so some accepted events would be deleted on arrival",
+			where, f.MaxAge.canonical(), f.Retention.canonical())
 	}
 
 	if err := validateAllow(where+".write.allow", f.Write.Allow); err != nil {
