@@ -357,6 +357,45 @@ func TestBKindRequiresAuthAndAuthorship(t *testing.T) {
 	}
 }
 
+// Most clients send a kind 4 with a "p" tag and nothing else. The reference
+// relay takes it as it is and keeps it for its kind's retention, without asking
+// for an expiration or a client tag.
+func TestBKindAcceptsPlainClientDMs(t *testing.T) {
+	relay, store := newBKindRelay(t, "")
+	server := httptest.NewServer(relay)
+	defer server.Close()
+
+	alice := dial(t, server.URL)
+	bob := dial(t, server.URL)
+	bob.authenticate()
+
+	plain := &nostr.Event{CreatedAt: nostr.Now(), Kind: 4, Tags: nostr.Tags{{"p", bob.pk}}, Content: "ciphertext"}
+	if err := plain.Sign(alice.sk); err != nil {
+		t.Fatal(err)
+	}
+	if res := alice.publishAuthed(plain); !res.OK {
+		t.Fatalf("a plain kind 4 was rejected: %q", res.Reason)
+	}
+
+	events, closed := bob.query(nostr.Filter{Kinds: []int{4}, Tags: nostr.TagMap{"p": {bob.pk}}})
+	if closed != "" || len(events) != 1 || events[0].ID != plain.ID {
+		t.Fatalf("the recipient did not get the DM: %d events, closed %q", len(events), closed)
+	}
+
+	// a DM planted past its retention is hidden from the recipient at once
+	stale := &nostr.Event{CreatedAt: nostr.Now() - 31*24*3600, Kind: 4, Tags: nostr.Tags{{"p", bob.pk}}, Content: "old"}
+	stale.Sign(alice.sk)
+	if err := store.SaveEvent(context.Background(), stale); err != nil {
+		t.Fatal(err)
+	}
+	events, _ = bob.query(nostr.Filter{Kinds: []int{4}, Tags: nostr.TagMap{"p": {bob.pk}}})
+	for _, evt := range events {
+		if evt.ID == stale.ID {
+			t.Fatal("a DM past its retention was served")
+		}
+	}
+}
+
 func TestBKindWriteRules(t *testing.T) {
 	relay, _ := newBKindRelay(t, "")
 	server := httptest.NewServer(relay)
@@ -398,27 +437,27 @@ func TestBKindWriteRules(t *testing.T) {
 			reason: "content is too large",
 		},
 		{
-			name: "missing expiration",
+			name: "older than retention",
 			evt: func() *nostr.Event {
 				evt := valid()
-				evt.Tags = nostr.Tags{{"p", bob.pk}, {"client", "bkind-test"}}
+				evt.CreatedAt = nostr.Now() - 31*24*3600
 				evt.Sign(alice.sk)
 				return evt
 			},
-			reason: `missing mandatory "expiration" tag`,
+			reason: "older than this relay's retention (30d)",
 		},
 		{
-			name: "expiration too far away",
+			name: "created_at too far in the future",
 			evt: func() *nostr.Event {
 				evt := valid()
-				evt.Tags[1] = expirationTag(76 * time.Hour)
+				evt.CreatedAt = nostr.Now() + 3600
 				evt.Sign(alice.sk)
 				return evt
 			},
-			reason: "too far in the future",
+			reason: "too far in the future (max 15m)",
 		},
 		{
-			name: "expiration in the past",
+			name: "optional expiration already passed",
 			evt: func() *nostr.Event {
 				evt := valid()
 				evt.Tags[1] = nostr.Tag{"expiration", fmt.Sprint(int64(time.Now().Add(-time.Minute).Unix()))}
@@ -426,16 +465,6 @@ func TestBKindWriteRules(t *testing.T) {
 				return evt
 			},
 			reason: "already expired",
-		},
-		{
-			name: "missing client tag",
-			evt: func() *nostr.Event {
-				evt := valid()
-				evt.Tags = nostr.Tags{{"p", bob.pk}, expirationTag(time.Hour)}
-				evt.Sign(alice.sk)
-				return evt
-			},
-			reason: `missing mandatory "client" tag`,
 		},
 		{
 			name: "too many tags",

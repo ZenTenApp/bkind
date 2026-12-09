@@ -105,7 +105,8 @@ BKIND_ADDR=127.0.0.1:3334
 # but every message is lost on restart.
 BKIND_DB=/var/lib/bkind
 
-# how often expired events are swept out of the store
+# how often expired events (NIP-40 tags and per-kind retention) are swept out of
+# the store
 BKIND_SWEEP_INTERVAL=5m
 
 # how much is logged, and in what shape. stderr is the only sink: journald owns the
@@ -128,7 +129,7 @@ sudo editor /etc/bkind/bkind.env
 | `BKIND_URL` | `-url` | empty | public `ws://`/`wss://` URL used for NIP-42 and NIP-62 |
 | `BKIND_ADDR` | `-addr` | `:3334` | listen address |
 | `BKIND_DB` | `-db` | empty | store directory; empty means in-memory |
-| `BKIND_SWEEP_INTERVAL` | `-sweep-interval` | `5m` | expired-event sweep period |
+| `BKIND_SWEEP_INTERVAL` | `-sweep-interval` | `5m` | sweep period for NIP-40 expirations and per-kind `retention` |
 | `BKIND_LOG_LEVEL` | `-log-level` | `info` | `debug`, `info`, `warn` or `error`; stderr is the only sink |
 | `BKIND_LOG_FORMAT` | `-log-format` | `text` | `text` for the journal, `json` for a log shipper |
 | `BKIND_CONFIG` | — | empty | JSON policy file, keyed by kind; see [Configuring a relay](./configuration.md) |
@@ -172,8 +173,9 @@ re-baseline after an upgrade, regenerate the file and review the diff — that d
 whole point of the exercise.
 
 The defaults are the reference relay and they already satisfy every rule in
-[the spec](./dm-only-relay.md): kinds `4,5,62`, no ephemeral kinds, 75h expiration,
-4KB content, one `client` tag, auth on reads and writes, `COUNT` refused, rate limits
+[the spec](./dm-only-relay.md): kinds `4,5,62`, no ephemeral kinds, 30 days of
+retention for Kinds 4 and 5 (Kind 62 is kept forever), 4KB content, one `p` tag on
+Kind 4 and no other mandatory tag, auth on reads and writes, `COUNT` refused, rate limits
 per npub and per ip. A minimal deployment therefore sets **only** `BKIND_URL`,
 `BKIND_ADDR` and `BKIND_DB`; add a `BKIND_CONFIG` file only to deviate from that.
 The default rate limits assume a small personal relay: 30 events/hour and 200/day per
@@ -364,7 +366,14 @@ curl -sS -H 'Accept: application/nostr+json' https://dm.example.com | jq .
 ```
 
 Expect `supported_nips` to be exactly `[4, 9, 11, 40, 42, 62]` — no `45`, because
-`count.reject` is `true` and the relay refuses every `COUNT` — plus:
+`count.reject` is `true` and the relay refuses every `COUNT` — the retention of
+Kinds 4 and 5 (30 days; Kind 62 is kept forever, so it is not listed):
+
+```json
+"retention": [{"time": 2592000, "kinds": [[4, 4], [5, 5]]}]
+```
+
+plus:
 
 ```json
 "limitation": {
@@ -387,13 +396,11 @@ BOB=$(nak key generate);   BPUB=$(nak key public "$BOB")
 EXP=$(( $(date +%s) + 3600 ))
 
 # 1. unauthenticated write is refused with a NIP-42 challenge
-nak event -k 4 -c 'ciphertext' -t p="$BPUB" -t expiration="$EXP" -t client=test \
-  --sec "$ALICE" "$RELAY"
+nak event -k 4 -c 'ciphertext' -t p="$BPUB" --sec "$ALICE" "$RELAY"
 # -> failed: auth-required: you must be authenticated to publish to this relay (NIP-42)
 
-# 2. same event with --auth succeeds
-nak event -k 4 -c 'ciphertext' -t p="$BPUB" -t expiration="$EXP" -t client=test \
-  --sec "$ALICE" --auth "$RELAY"
+# 2. same event with --auth succeeds: no expiration or client tag is needed
+nak event -k 4 -c 'ciphertext' -t p="$BPUB" --sec "$ALICE" --auth "$RELAY"
 # -> success.
 
 # 3. the author reads it back
@@ -421,14 +428,14 @@ event` gets `--sec "$ALICE" --auth "$RELAY"`.
 
 | Requirement | Command | Expected |
 |---|---|---|
-| Only kinds `4,5,62` | `nak event -k 1 -c hi -t expiration=$EXP -t client=test …` | `blocked: Kind 1 events are not allowed on this relay` |
-| No ephemeral kinds | `nak event -k 20001 -c hi -t expiration=$EXP -t client=test …` | the same, for kind 20001 |
-| Expiration is mandatory | `nak event -k 4 -c x -t p=$BPUB -t client=test …` (no `expiration`) | `invalid: missing mandatory "expiration" tag` |
-| Expiration ≤ 75h | `EXP=$(( $(date +%s) + 76*3600 ))` | `invalid: expiration is too far in the future (max 75h0m0s)` |
+| Only kinds `4,5,62` | `nak event -k 1 -c hi …` | `blocked: Kind 1 events are not allowed on this relay` |
+| No ephemeral kinds | `nak event -k 20001 -c hi …` | the same, for kind 20001 |
+| No tag but `p` is required | `nak event -k 4 -c x -t p=$BPUB …` (no `expiration`, no `client`) | accepted |
+| Retention 30 days | `nak event -k 4 -c x -t p=$BPUB --ts $(( $(date +%s) - 31*86400 )) …` | `invalid: event is older than this relay's retention (30d)` |
+| Expiration not in the past | `nak event -k 4 -c x -t p=$BPUB -t expiration=$(( $(date +%s) - 60 )) …` | `invalid: event is already expired` |
+| Clock skew ≤ 15m | `nak event -k 4 -c x -t p=$BPUB --ts $(( $(date +%s) + 3600 )) …` | `invalid: event is too far in the future (max 15m)` |
 | Content ≤ 4096 | `nak event -k 4 -c "$(head -c 4097 /dev/zero \| tr '\0' a)" …` | `invalid: content is too large (4097 bytes, max 4096)` |
 | ≤ 16 tags, name ≤ 64, value ≤ 256 | add 17 `-t p=…`, or one `-t p=$(printf 'a%.0s' {1..257})` | `invalid: too many tags` / `invalid: tag value is too long` |
-| Exactly one `client` tag | drop it, or pass `-t client=a -t client=b` | `invalid: missing mandatory "client" tag` / `invalid: multiple "client" tags` |
-| Tags are mandatory, not optional | same event with `-t client=` | `invalid: "client" tag must have a non-empty value` |
 | Exactly one `p` tag | pass two: `-t p=$BPUB -t p=$CPUB` | `invalid: multiple "p" tags` |
 | No shape rules | add `-t e=<event-id>` (NIP-04 replies), or address it to `$APUB` (self) | accepted: nothing outside the rule is checked |
 | Auth on write | omit `--auth` | `auth-required: you must be authenticated to publish to this relay (NIP-42)` |
@@ -437,7 +444,7 @@ event` gets `--sec "$ALICE" --auth "$RELAY"`.
 | Reads are pinned | step 5 above (Carol's filter) | `restricted: events of this kind are only visible …` |
 | `COUNT` refused | `nak count -k 4 -a $APUB --sec "$ALICE" --auth "$RELAY"` | the `COUNT` is refused, never answered |
 | Rate limits | `for i in $(seq 31); do nak event …; done` | the 31st says `rate-limited: slow down, please` |
-| Expired events disappear | publish with `EXP=$(( $(date +%s) + 5 ))`, wait, read | no event, before the 5-minute sweep even runs |
+| Expired events disappear | publish with `-t expiration=$(( $(date +%s) + 5 ))`, wait, read | no event, before the 5-minute sweep even runs |
 | Persistence | restart, read again | still there |
 | NIP-11 agrees | `curl -sS -H 'Accept: application/nostr+json' …` | `supported_nips` is `[4, 9, 11, 40, 42, 62]`, `auth_required: true` |
 
@@ -492,6 +499,42 @@ sudo systemctl start bkind
 Badger tolerates a clean stop and also recovers from a crash, but stopping first
 avoids replaying a partially written value log.
 
+**Moving a pinned policy file to retention.** Relays deployed before `retention`
+existed pinned a `/etc/bkind/bkind.json` that demands an `expiration` and a
+`client` tag on every event, and the deploy script keeps a pinned file as it is.
+The change is a manual edit, in this order — an older binary refuses the unknown
+`retention` field and would not start:
+
+1. Upgrade the binary (above). The old file is still valid for the new binary, so
+   the relay keeps running with the old rules.
+2. Back up and edit the file. In each kind's rule:
+   - drop `"expiration"` and `"client"` from `required_tags` (Kind 4 keeps `"p"`);
+   - set `"max_expiration": "0s"` — otherwise an `expiration` tag further out
+     than the cap is still rejected;
+   - set `"max_age_event_in_future": "15m"`;
+   - add `"retention": "30d"` to Kinds 4 and 5, and `"retention": "0s"` (forever)
+     to Kind 62.
+
+   ```sh
+   sudo cp -a /etc/bkind/bkind.json /etc/bkind/bkind.json.bak-$(date +%F)
+   sudo editor /etc/bkind/bkind.json
+   ```
+
+   Or regenerate the file from the new defaults and re-apply your own edits from
+   the backup: `sudo bash scripts/deploy-ubuntu.sh` and answer **yes** to
+   *Regenerate it from the binary's defaults*.
+3. Validate, then restart:
+
+   ```sh
+   sudo -u bkind env $(grep -v '^#' /etc/bkind/bkind.env | xargs) \
+     /usr/local/bin/bkind -print-config >/dev/null && sudo systemctl restart bkind
+   journalctl -u bkind -n 5   # the listening line reads retention="4=30d 5=30d 62=forever"
+   ```
+
+The first sweep after the restart applies the retention to events already stored.
+Events published under the old rules all carry an expiration within 75 hours, so
+nothing is lost that would not have expired anyway.
+
 **Backups.** The store is a directory, so a cold copy is enough:
 
 ```sh
@@ -501,14 +544,16 @@ sudo systemctl start bkind
 ```
 
 Two caveats specific to this relay: only one process can open a badger directory
-(it holds a `LOCK` file), and every event expires within 75 hours, so a backup
+(it holds a `LOCK` file), and Kind 4 and 5 events are kept for 30 days, so a backup
 older than that holds mostly expired messages. Backups are for the stream of
 recent messages and for the vanish blocklist, not an archive.
 
-**Disk.** A message costs roughly its content plus ~1KB of indexes, and nothing
-lives longer than 75 hours, so steady-state usage is bounded by traffic: a
-thousand 1KB messages per day is a few tens of megabytes. Give it 10GB and forget
-about it, but do watch it if a kind's `max_expiration` is raised.
+**Disk.** A message costs roughly its content plus ~1KB of indexes, and no Kind 4
+or 5 lives longer than its 30-day retention, so steady-state usage is bounded by
+traffic: a thousand 1KB messages per day is under a hundred megabytes. Give it
+10GB and forget about it, but do watch it if a kind's `retention` is raised. Kind
+62 vanish requests are kept forever, but there is at most one per key. The sweep
+logs `retention sweep kind=… deleted=…` at `info` whenever it removed something.
 
 **Scaling.** This setup is one process on one box. Badger's directory lock rules
 out running two replicas on the same volume, and the rate limiters keep their

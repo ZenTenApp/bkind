@@ -1,0 +1,7 @@
+{
+  "4": {
+    "description": "a kind that accepts events older than it keeps them",
+    "max_age_of_event": "60d",
+    "retention": "30d"
+  }
+}

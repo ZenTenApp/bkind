@@ -63,6 +63,7 @@ func (em *expirationManager) start(ctx context.Context) {
 	// already-expired events stay readable for a whole interval
 	em.initialScan(ctx)
 	em.checkExpiredEvents(ctx)
+	em.relay.sweepRetention(ctx)
 
 	timer := time.NewTimer(em.getInterval())
 	defer timer.Stop()
@@ -73,6 +74,7 @@ func (em *expirationManager) start(ctx context.Context) {
 			return
 		case <-timer.C:
 			em.checkExpiredEvents(ctx)
+			em.relay.sweepRetention(ctx)
 			timer.Reset(em.getInterval())
 		}
 	}

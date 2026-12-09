@@ -22,8 +22,10 @@ Status: implemented on branch `complex/bkind`.
 | Kinds | `{4, 5, 62}` only, no ephemeral (the document's keys) |
 | Payload size | `len(content) <= 4096` bytes |
 | Frame backstop | `MaxMessageSize ~= 12KB` (websocket read limit, not a check) |
-| Expiration | mandatory, exactly one tag, `now < expiration <= now + 75h` |
-| Client tag | mandatory, exactly one, non-empty value |
+| Retention | server-side, from `created_at`: Kind 4 and 5 for 30 days, Kind 62 forever; nothing asked of the client |
+| Expiration | optional NIP-40 tag, honoured when it comes before the retention; one already in the past is rejected |
+| Clock skew | `created_at` at most 15 minutes in the future, so a client cannot outlive the retention |
+| Client tag | optional |
 | Authentication | NIP-42 on writes and reads; write author must equal authed key |
 | Privacy | Kind 4 visible to author and `p` recipient only |
 | Tags | max 16 tags, tag name max 64 bytes, tag value max 256 bytes |
@@ -151,6 +153,17 @@ scans **and** sweeps before the first tick, and the interval is configurable wit
 `Relay.SetExpirationInterval`. The example additionally wraps `QueryEvents` with
 `dropExpired`, so an answer never depends on when the last sweep ran.
 
+### Retention instead of mandatory expiration
+
+The relay first demanded an `expiration` tag (at most 75h out) and a `client`
+tag on every event. Most clients send neither, so most clients could not use
+the relay. The lifetime is now the relay's own business: each kind has a
+`retention`, counted from `created_at`, and `Relay.SetRetention` makes the core
+sweep delete `{kinds: [k], until: now - retention}` on every sweep interval and
+hide those events from queries before then. The NIP-40 heap stays for events
+that do carry a tag, so deletion happens at whichever deadline comes first. See
+[Retention](./configuration.md#retention).
+
 Paging got a shared helper, `forEachEventPage`: an empty filter is not "no limit"
 across stores (some treat `Limit: 0` as "return nothing"), so the walk uses an
 explicit page size and continues until a short page. It also hands each page over
@@ -235,7 +248,7 @@ k.RestrictKind(),            // the document's kinds
 c.writePolicy(),             // the checks of the event's own effective rule —
 // the kind's own rule, in this order:
 //   write.allow, require_auth, max_age_of_event, max_age_event_in_future,
-//   max_expiration + required_tags, tag_patterns, max_event_size,
+//   retention, max_expiration + required_tags, tag_patterns, max_event_size,
 //   max_event_content_size, tag_limits,
 //   the kind's structural validator, the kind's write rate limits
 ```
@@ -245,7 +258,8 @@ carries the per-kind auth and visibility requirements), `NoEmptyFilters`,
 `NoSearchQueries` plus the read limiters; `RejectCountFilter` is `k.ReadFilter`;
 `PreventBroadcast` is `k.PreventBroadcast`; `RejectConnection` is the connection
 limiters. The NIP-11 document is derived from the same config, including
-`supported_nips`.
+`supported_nips` and `retention`. Each kind's `retention` is set on the relay
+with `Relay.SetRetention`.
 
 The store, `ServiceURL`, `MaxMessageSize`, the expiration sweep interval and the HTTP
 server stay explicit in `main.go` — they are structure, not policy.
@@ -255,12 +269,15 @@ server stay explicit in `main.go` — they are structure, not policy.
 - `bkind_test.go` wires the reference config (`policies.DefaultConfig()`, which is the
   embedded document; rate limits off) and drives it over a real
   websocket: the NIP-42 challenge round trip, authorship binding, the whole
-  `RejectEvent` table (kind, content size, expiration, client tag, tag shape), the
+  `RejectEvent` table (kind, content size, retention, clock skew, tag shape), a
+  plain-client DM with no `expiration` or `client` tag, the
   read matrix (author, recipient, third party, unauthenticated), live delivery to the
   recipient only, deletion by author vs
   third party (including the re-publish attempt), the vanish request (foreign
   relay tag, erasure, refusing older events, missing `DeleteEvent`), NIP-11, and
-  the startup expiration sweep.
+  the startup expiration sweep. `retention_test.go` covers the retention sweep
+  (deadline boundary, kinds without retention, more than one page) and the read
+  filter.
 - `policies/dm_test.go` covers each policy directly, including the boundary
   values: 4096 vs 4097 bytes of content, 16 vs 17 tags, 64 vs 65 byte tag names,
   256 vs 257 byte tag values, exactly 75h vs 76h of expiration.
@@ -279,14 +296,15 @@ policy set from a JSON document named by `BKIND_CONFIG` (or `BKIND_CONFIG_JSON`)
 ## Accepted consequences
 
 - **Kind 5 and 62 read as author-only**, unlike Kind 4 which is author-or-recipient.
-- **Deletion is not durable past expiration.** A Kind 5 self-prunes after at most
-  75 hours; after the sweep the sender, who still holds the original, can
-  re-publish it. Deletion is author-only, so this is not a new trust problem. If
-  "delete means gone" is required, a Kind 5's expiration must be at least that of
-  its targets.
-- **Kind 62 blocks re-publication for the life of the stored Kind 62**, that is,
-  up to 75 hours after it was sent.
-- **Expiration is enforced from the sweep and the read wrapper**, so a client that
+- **Deletion is not durable past retention.** A Kind 5 is kept 30 days, as long
+  as the Kind 4 it targets; after that the sender, who still holds the original,
+  could re-publish it — but it would be refused as older than the Kind 4
+  retention anyway. Deletion is author-only, so this is not a new trust problem.
+- **Kind 62 is kept forever**, so it blocks re-publication of the vanished key's
+  older events for good.
+- **`created_at` is chosen by the client.** A backdated event only shortens its
+  own life; a far-future one is refused by the 15-minute clock-skew limit.
+- **Expiration and retention are enforced from the sweep and the read path**, so a client that
   reads through a different query path (for example `COUNT` on its own events) may
   briefly see an event the sweep has not removed yet.
 - **Per-IP limits are only as good as the proxy in front of the relay.**

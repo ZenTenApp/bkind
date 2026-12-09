@@ -48,7 +48,13 @@ func (rl *Relay) handleRequest(ctx context.Context, id string, eose *sync.WaitGr
 		}
 
 		go func(ch chan *nostr.Event) {
+			now := nostr.Now()
 			for event := range ch {
+				// past its kind's retention but not swept yet: the answer must not
+				// depend on when the last sweep ran
+				if rl.pastRetention(event, now) {
+					continue
+				}
 				for _, ovw := range rl.OverwriteResponseEvent {
 					ovw(ctx, event)
 				}

@@ -20,10 +20,11 @@ no patch-a-field layer. `-print-config` prints the effective document.
     "require_auth": true,
     "max_event_size": 65536,
     "max_event_content_size": 4096,
-    "max_expiration": "75h",
+    "max_expiration": "0s",
     "max_age_of_event": "0s",
-    "max_age_event_in_future": "0s",
-    "required_tags": ["p", "expiration", "client"],
+    "max_age_event_in_future": "15m",
+    "retention": "30d",
+    "required_tags": ["p"],
     "tag_patterns": {"p": "^[0-9a-f]{64}$"},
     "tag_limits": {"max_tags": 16, "max_tag_name_chars": 64, "max_tag_value_chars": 256},
     "rate_limits": [
@@ -32,8 +33,8 @@ no patch-a-field layer. `-print-config` prints the effective document.
     ],
     "errors": {}
   },
-  "5":  {"description": "NIP-09 deletion requests", "...": "spelled out like kind 4, no p tag demanded"},
-  "62": {"description": "NIP-62 vanish requests", "...": "spelled out like kind 4, no p tag demanded"}
+  "5":  {"description": "NIP-09 deletion requests", "...": "spelled out like kind 4, no p tag demanded, retention 30d"},
+  "62": {"description": "NIP-62 vanish requests", "...": "spelled out like kind 4, no p tag demanded, kept forever"}
 }
 ```
 
@@ -64,6 +65,7 @@ fault each, so every failure message can be tried by hand:
 | `bad-size.json` | `4.max_event_size: "4KK"` |
 | `bad-duration.json` | `4.max_expiration: "P3W"` (weeks are not a span a relay can act on) |
 | `bad-regex.json` | `tag_patterns.d: "["` |
+| `bad-retention.json` | `max_age_of_event: "60d"` with `retention: "30d"` — events accepted only to be swept |
 | `empty-document.json` | `{}` — a relay that would serve nothing |
 | `gate-conflict.json` | `4.read.allow: ["*", <pubkey>]` |
 | `tag-budget-impossible.json` | `max_tags: 2` while `p`, `expiration` and `client` are mandatory |
@@ -172,6 +174,7 @@ Every setting a rule leaves out is its zero value, and every zero means
 | Zero | Means |
 |---|---|
 | `max_event_size`, `max_event_content_size`, `max_expiration`, `max_age_of_event`, `max_age_event_in_future` | no limit, no cap |
+| `retention` | kept forever |
 | `tag_limits` all zero | no tag-budget check |
 | `tag_patterns`, `required_tags`, `rate_limits` empty | none |
 | `errors` empty | the built-in wording |
@@ -208,9 +211,10 @@ appears.
 | `require_auth` | off | NIP-42 on writes: the author must be the authenticated key |
 | `max_event_size` | unlimited | limit on the serialized event — id, signature, tags and content — in bytes: `65536` or `"64KB"` |
 | `max_event_content_size` | unlimited | limit on the content alone, in bytes: `4096` or `"4KB"`; this is NIP-11's `max_content_length` |
-| `max_expiration` | no cap | how far a NIP-40 `expiration` tag may point |
-| `max_age_of_event` | no limit | reject events created_at older than this |
-| `max_age_event_in_future` | no limit | reject events created_at further ahead (clock-skew allowance) |
+| `max_expiration` | no cap | how far a NIP-40 `expiration` tag may point; an event asking for more is **rejected**. To bound storage without asking anything of clients, use `retention` |
+| `max_age_of_event` | no limit | reject events created_at older than this; must not exceed `retention` |
+| `max_age_event_in_future` | no limit | reject events created_at further ahead (clock-skew allowance). Set it whenever `retention` is: retention counts from `created_at`, which the client chooses |
+| `retention` | forever | how long the relay keeps an event of this kind, counted from its `created_at`; see [Retention](#retention) |
 | `required_tags` | none | tags that must appear exactly once, non-empty; `"expiration"` here makes NIP-40 mandatory, and `"p"` here is what makes a privileged kind recipient-visible |
 | `tag_patterns` | none | tag name → regular expression every value of that tag must match; `{"p": "^[0-9a-f]{64}$"}` is how a `p` tag is held to a pubkey |
 | `tag_limits` | none | `max_tags`, `max_tag_name_chars`, `max_tag_value_chars`. A `max_tags` smaller than the tags the rule demands (`required_tags`) is a startup error — it would reject every event |
@@ -287,6 +291,37 @@ need one edit:
 | `identifier_regex` | `tag_patterns.d` |
 | `privileged` | `read.privileged` |
 
+### Retention
+
+`retention` is a server-side lifetime: the relay keeps an event of that kind for
+the given span after its `created_at`, then deletes it. It asks nothing of the
+client, which is the point — most clients send neither an `expiration` nor a
+`client` tag, and a relay that demands them just looks broken.
+
+- **Deletion** happens at `min(created_at + retention, expiration tag)`: an
+  event's own NIP-40 expiration still wins when it comes first, and a tag further
+  out than the retention does not extend it.
+- **Reads** stop returning an event the moment it is past retention, so the
+  answer never depends on when the sweep last ran.
+- **Writes** of an event already past retention are rejected
+  (`invalid: event is older than this relay's retention (30d)`) instead of being
+  stored only to be swept. The same goes for an optional `expiration` tag that has
+  already passed (`invalid: event is already expired`), on every kind; a tag that
+  is not a timestamp is ignored, as NIP-40 ignores it.
+- **The sweep** runs every `BKIND_SWEEP_INTERVAL`, once per kind with a
+  retention: a paged `{kinds: [k], until: now - retention}` query whose results are
+  deleted. It holds nothing in memory, and logs one line per kind when it deleted
+  something: `retention sweep kind=4 retention=720h0m0s deleted=12 took=3ms`.
+- **`created_at` is the client's word.** A backdated event only shortens its own
+  life, but a far-future one would outlive the retention, so pair `retention`
+  with `max_age_event_in_future` (the reference relay uses `15m`).
+- Changing `retention` applies to events already stored: shorten it and the next
+  sweep removes everything past the new limit.
+
+The reference relay keeps Kinds 4 and 5 for `30d` and Kind 62 forever: a vanish
+request is what stops the vanished key's old events from being published again,
+so it must outlive them.
+
 ### Rejection messages
 
 `errors` overrides the wording of the rejections, with placeholders. The keys
@@ -298,6 +333,7 @@ are stable; the built-in wording may change between versions, the keys do not.
 | `auth_required` | unauthenticated or wrong-key publish | — |
 | `too_old` | older than `max_age_of_event` | `{limit}` |
 | `in_future` | further ahead than `max_age_event_in_future` | `{limit}` |
+| `retention` | an event already older than `retention` | `{limit}` |
 | `expiration` | a bad, past or too-far NIP-40 tag | `{limit}` |
 | `missing_tag` | a missing or duplicated required tag | `{tag}` |
 | `tag_pattern` | a tag value that misses its pattern | `{tag}`, `{pattern}`, `{value}` |
@@ -327,8 +363,11 @@ Messages keep their NIP-01 prefixes (`auth-required:`, `blocked:`, `invalid:`,
 
 `supported_nips` is computed from the document, so it cannot claim a feature the
 relay does not have: `11` always, `4` if Kind 4 is served, `9` for Kind 5, `62`
-for Kind 62, `40` if any kind requires or caps an expiration, `42` if any kind
-requires auth, `45` only when `COUNT` is answered. The limitation document's
+for Kind 62, `40` always (an `expiration` tag is honoured on every kind, whether
+or not a rule demands one), `42` if any kind requires auth, `45` only when
+`COUNT` is answered. `retention` lists every kind with a `retention`, grouped by
+duration, as `{"kinds": [[4, 4], [5, 5]], "time": 2592000}`; a kind kept forever
+is left out, which is what NIP-11 means by it. The limitation document's
 `max_event_tags` and `max_content_length` are the maxima across the rules
 (`max_content_length` comes from each rule's `max_event_content_size`), and
 `max_message_length` stays the relay-wide frame limit — the per-kind event

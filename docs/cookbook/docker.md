@@ -187,16 +187,13 @@ Then the actual behaviour, with [`nak`](https://github.com/fiatjaf/nak)
 export RELAY=wss://dm.example.com
 ALICE=$(nak key generate); APUB=$(nak key public "$ALICE")
 BOB=$(nak key generate);   BPUB=$(nak key public "$BOB")
-EXP=$(( $(date +%s) + 3600 ))
 
 # 1. refused without NIP-42 auth
-nak event -k 4 -c 'ciphertext' -t p="$BPUB" -t expiration="$EXP" -t client=test \
-  --sec "$ALICE" "$RELAY"
+nak event -k 4 -c 'ciphertext' -t p="$BPUB" --sec "$ALICE" "$RELAY"
 # -> auth-required: you must be authenticated to publish to this relay (NIP-42)
 
-# 2. accepted with --auth
-nak event -k 4 -c 'ciphertext' -t p="$BPUB" -t expiration="$EXP" -t client=test \
-  --sec "$ALICE" --auth "$RELAY"
+# 2. accepted with --auth; no expiration or client tag is needed
+nak event -k 4 -c 'ciphertext' -t p="$BPUB" --sec "$ALICE" --auth "$RELAY"
 
 # 3. the recipient reads their own mailbox
 nak req -k 4 -t p="$BPUB" --sec "$BOB" --auth "$RELAY"

@@ -115,6 +115,10 @@ type Relay struct {
 	// NIP-40 expiration manager
 	expirationManager      *expirationManager
 	expirationManagerStart sync.Once
+
+	// per-kind retention, swept on the expiration interval; see SetRetention
+	retention   map[int]time.Duration
+	retentionMu sync.RWMutex
 }
 
 // ensureExpirationManager starts the NIP-40 sweeper once, the first time the relay
@@ -127,8 +131,8 @@ func (rl *Relay) ensureExpirationManager() {
 	})
 }
 
-// SetExpirationInterval controls how often expired events are swept from the
-// store. It is safe to call at any time, but a very short interval combined with a
+// SetExpirationInterval controls how often expired events — NIP-40 expirations
+// and per-kind retention (SetRetention) — are swept from the store. It is safe to call at any time, but a very short interval combined with a
 // slow store will keep the sweep running continuously. The default is one hour.
 func (rl *Relay) SetExpirationInterval(d time.Duration) {
 	if d > 0 {

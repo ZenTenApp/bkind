@@ -27,9 +27,9 @@ in [`examples/bkind/main.go`](./examples/bkind/main.go).
 |---|---|---|
 | **Only Kind 4** | Kind 4 only, plus the two utility kinds needed to operate it: Kind 5 (NIP-09 delete) and Kind 62 (NIP-62 vanish request). No ephemeral kinds, no social kinds. The set is the key list of the config document, not a literal, and one value drives the write gate, the filter rewrite, reads, `COUNT`, live delivery and NIP-11. | `policies/default.json` |
 | **Privileged** | A Kind 4 is readable only by its author and its `p` recipient: every filter must pin `authors` or `#p` to the authenticated pubkey. Kind 5 and 62 are readable by their author only. The same check runs on live delivery, so a wide subscription cannot leak events after its `REQ` was rejected. `COUNT` is refused for the same reason. | `read.privileged` per kind, derived into `KindRules.ReadFilter`, `KindRules.PreventBroadcast`, `KindRules.RejectCount` (the `DM*` functions are wrappers over the default kind set) |
-| **Mandatory expiration, max 75h** | Exactly one `expiration` tag, a unix timestamp, in the future and no further than 75 hours away. Expired events are filtered out of queries even before the background sweep deletes them. | `required_tags: ["expiration", …]` + `max_expiration: "75h"` per kind |
+| **Server-side retention** | Kind 4 and Kind 5 are kept 30 days from their `created_at`, Kind 62 forever. Clients are asked for nothing: an `expiration` tag is optional, and when one is present it still applies if it comes first. Events past retention are filtered out of queries even before the background sweep deletes them; an event that arrives already past it, or with an `expiration` tag already in the past, is rejected. `created_at` may be at most 15 minutes in the future, so a client cannot extend its own retention. | `retention` and `max_age_event_in_future` per kind (`Relay.SetRetention` under it). A mandatory, capped NIP-40 tag is still available as `required_tags: ["expiration"]` + `max_expiration` |
 | **Max content 4 KB, event 64 KB** | `len(content) <= 4096` bytes, and the serialized event at most 64 KB. The content limit is on the payload, not the serialized event; the 12 KB websocket frame limit is only a backstop. | `max_event_content_size` and `max_event_size` per kind (`MaxContentLen` and `MaxEventLen` under them) |
-| **Mandatory tags** | Exactly one non-empty `client` tag, and the mandatory `expiration` tag above. | `required_tags` per kind (`RequireTag` under it) |
+| **Mandatory tags** | A Kind 4 must carry exactly one `p` tag, a hex pubkey. Nothing else is required: `client` and `expiration` are optional. | `required_tags` and `tag_patterns` per kind (`RequireTag` under it) |
 | **Authenticated** | NIP-42 on writes and reads. The author of an event must equal the authenticated key. Rejections use the `auth-required:` prefix so clients know to authenticate and retry. | `require_auth` per kind (`RequireAuthedAuthor` under it) |
 | **Rate limits: 1h, 1d, per npub, per ip** | Writes: 30/hour and 200/day per npub; 60/hour and 400/day per IP, per kind. Reads: 60/hour and 400/day per npub; 120/hour and 800/day per IP. Connections: 120/hour per IP. | `rate_limits` (per kind, defaulted at the top level), `read_limits`, `connection_limits` |
 | **Tag restrictions** | At most 16 tags; tag names at most 64 bytes; every tag value at most 256 bytes. Checked on every tag and every position, unlike `PreventLargeTags`. | `tag_limits` per kind (`TagShapeLimits` under it) |
@@ -47,8 +47,8 @@ The relay began as "Kind 4 only". Five decisions changed or sharpened that:
 
 1. **Kinds 5 and 62 are allowed.** With only Kind 4, a message could never be
    deleted and an identity could never be erased. Both extra kinds are
-   constrained: a Kind 5 may only carry `e` references (plus `client` and
-   `expiration`) and may only target the sender's own events; Kind 62 is
+   constrained: a Kind 5 may only carry `e` references (plus optional tags
+   such as `client` and `expiration`) and may only target the sender's own events; Kind 62 is
    self-signed and relay-scoped. Neither is readable by anyone but its author.
 2. **`COUNT` is rejected, not filtered.** A count over direct messages leaks
    metadata even when no event is returned, so `DMCountPolicy` applies the same
@@ -123,9 +123,9 @@ go run ./examples/bkind                 # in-memory store, ws://localhost:3334
 BKIND_DB=./data go run ./examples/bkind # badger on disk, survives restarts
 ```
 
-It is the relay described above: authenticated Kind 4 messages, max 75 hours of
-retention, 4 KB of content, mandatory `expiration` and `client` tags, and the
-rate limits in the table. The whole policy set is one document —
+It is the relay described above: authenticated Kind 4 messages, 30 days of
+retention, 4 KB of content, a mandatory `p` tag, and the rate limits in the
+table. The whole policy set is one document —
 `policies/default.json`, embedded in the binary — and every per-kind setting
 lives in that kind's own rule: no top-level defaults, no inheritance. The relay
 loads the embedded document, then a JSON file, then `BKIND_KINDS`, then flags:
@@ -147,7 +147,7 @@ BKIND_CONFIG=bkind.json go run ./examples/bkind
 | `BKIND_ADDR` | `-addr` | `:3334` | listen address |
 | `BKIND_URL` | `-url` | *(empty)* | public `ws(s)://` URL; must match what clients connect to, used by NIP-42 and NIP-62 |
 | `BKIND_DB` | `-db` | *(empty)* | database directory; empty means in-memory and nothing is persisted |
-| `BKIND_SWEEP_INTERVAL` | `-sweep-interval` | `5m` | how often expired events are deleted |
+| `BKIND_SWEEP_INTERVAL` | `-sweep-interval` | `5m` | how often expired events (NIP-40 tags and per-kind retention) are deleted |
 | `BKIND_LOG_LEVEL` | `-log-level` | `info` | `debug`, `info`, `warn` or `error`; everything is written to stderr |
 | `BKIND_LOG_FORMAT` | `-log-format` | `text` | `text` for a journal or a terminal, `json` for a log shipper |
 | `BKIND_KINDS` | `-kinds` | `4,5,62` | comma-separated kinds the relay serves; drops the rules of kinds it leaves out |

@@ -74,8 +74,9 @@ func (c Config) writePolicy() func(context.Context, *nostr.Event) (bool, string)
 // filter overwrite, the read policy, COUNT, live delivery and NIP-11 cannot
 // disagree.
 //
-// It does not touch the store, the expiration sweeper or ServiceURL: those stay
-// explicit in the wiring file.
+// It sets each kind's retention on the relay (Relay.SetRetention), but it does not
+// touch the store, the sweep interval or ServiceURL: those stay explicit in the
+// wiring file.
 func (c Config) Wire(relay *bkind.Relay) error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -84,6 +85,11 @@ func (c Config) Wire(relay *bkind.Relay) error {
 	k := c.KindRules()
 
 	relay.Negentropy = c.Settings.Negentropy
+
+	// ------------------------------------------------------------- retention
+	for _, kind := range c.KindNumbers() {
+		relay.SetRetention(int(kind), c.Rule(kind).Retention.Duration)
+	}
 
 	// ---------------------------------------------------------------- writes
 	relay.RejectEvent = append(relay.RejectEvent,
@@ -137,11 +143,8 @@ func (c Config) applyNIP11(relay *bkind.Relay, k KindRules) error {
 		relay.Info.Description = c.defaultDescription(k)
 	}
 
-	anyExpiration, anyAuth, maxTags, maxContent := false, false, 0, 0
+	anyAuth, maxTags, maxContent := false, 0, 0
 	for _, rule := range c.RulesByKind() {
-		if slices.Contains(rule.RequiredTags, "expiration") || rule.MaxExpiration.Duration > 0 {
-			anyExpiration = true
-		}
 		if rule.RequireAuth {
 			anyAuth = true
 		}
@@ -164,9 +167,9 @@ func (c Config) applyNIP11(relay *bkind.Relay, k KindRules) error {
 			nips[62] = true // request to vanish
 		}
 	}
-	if anyExpiration {
-		nips[40] = true
-	}
+	// the relay honours an "expiration" tag on every kind, whether or not a rule
+	// demands one
+	nips[40] = true
 	if anyAuth {
 		nips[42] = true
 	}
@@ -210,7 +213,33 @@ func (c Config) applyNIP11(relay *bkind.Relay, k KindRules) error {
 		RestrictedWrites: anyAuth,
 	}
 
+	relay.Info.Retention = c.retentionDocument()
+
 	return nil
+}
+
+// retentionDocument is the NIP-11 "retention" list: one entry per distinct
+// retention, naming its kinds. A kind without a retention is kept forever, which
+// is what NIP-11 means by a kind left out of the list, so it is not named. Each
+// kind is written as the one-kind range [k, k]: the document type has no other
+// way to mix single kinds and ranges.
+func (c Config) retentionDocument() []*nip11.RelayRetentionDocument {
+	var out []*nip11.RelayRetentionDocument
+	byTime := map[int64]*nip11.RelayRetentionDocument{}
+	for _, kind := range c.KindNumbers() {
+		seconds := int64(c.Rule(kind).Retention.Seconds())
+		if seconds <= 0 {
+			continue
+		}
+		entry, ok := byTime[seconds]
+		if !ok {
+			entry = &nip11.RelayRetentionDocument{Time: seconds}
+			byTime[seconds] = entry
+			out = append(out, entry)
+		}
+		entry.Kinds = append(entry.Kinds, []int{int(kind), int(kind)})
+	}
+	return out
 }
 
 // defaultDescription is generated from the kind list, so the NIP-11 document
